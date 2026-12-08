@@ -134,6 +134,7 @@ if TYPE_CHECKING:  # pragma: no cover - for the type checker, not for running
 
 __all__ = [
     "WritableRNTuple",
+    "ArraySpec",
     "CollectionSpec",
     "LowPrecisionSpec",
     "RecordSpec",
@@ -951,6 +952,68 @@ def _awkward_spec(name: str, values: Any) -> Any:
     return [spec_of(name, ak.flatten(values, axis=1))]
 
 
+class ArraySpec:
+    """A fixed-size ``std::array<T, N>`` field: its C++ type name, element spec, and length."""
+
+    __slots__ = ("cxx", "item", "size")
+
+    def __init__(self, cxx: str, item: Any, size: int) -> None:
+        self.cxx = str(cxx)
+        self.item = item
+        self.size = int(size)
+
+    def __repr__(self) -> str:
+        return f"<ArraySpec {self.cxx}>"
+
+
+class _Array(_Writer):
+    """A fixed-size array of ``size`` items per entry, stored flat in its item subfield."""
+
+    __slots__ = ("size", "item")
+
+    def __init__(self, name: str, size: int) -> None:
+        super().__init__(name)
+        self.size = size
+        self.item: _Writer | None = None
+
+    def prepare(self, values: Any) -> Any:
+        assert self.item is not None
+        if isinstance(values, np.ndarray) and values.ndim >= 2:
+            if values.shape[1] != self.size:
+                raise ValueError(
+                    f"the field {self.name!r} holds {self.size} items per entry, and these are "
+                    f"shaped {values.shape}"
+                )
+            flat = values.reshape((values.shape[0] * self.size, *values.shape[2:]))
+            return len(values), self.item.prepare(flat)
+        rows = list(values)
+        flat_list: list[Any] = []
+        for row in rows:
+            seq = list(row)
+            if len(seq) != self.size:
+                raise ValueError(
+                    f"the field {self.name!r} holds {self.size} items per entry, and an entry "
+                    f"has {len(seq)}"
+                )
+            flat_list.extend(seq)
+        return len(rows), self.item.prepare(flat_list)
+
+    def length(self, prepared: Any) -> int:
+        return int(prepared[0])
+
+    def sizes(self, prepared: Any) -> np.ndarray[Any, Any]:
+        count, items = prepared
+        assert self.item is not None
+        if not count:
+            return np.zeros(0, np.int64)
+        return self.item.sizes(items).reshape(count, self.size).sum(axis=1)
+
+    def put(self, prepared: Any, a: int, b: int) -> None:
+        _count, items = prepared
+        assert self.item is not None
+        self.item.put(items, a * self.size, b * self.size)
+
+
 class CollectionSpec:
     """A field that is a set or a map: the C++ name it is written with, and its item's.
 
@@ -1269,12 +1332,22 @@ class WritableRNTuple:
     def _declare(self, name: str, spec: Any, parent: int | None = None) -> _Writer:
         if isinstance(spec, RecordSpec):
             return self._record(name, spec, parent)
+        if isinstance(spec, ArraySpec):
+            return self._array(name, spec, parent)
         if isinstance(spec, CollectionSpec):
             return self._collection(name, spec, parent)
         if isinstance(spec, LowPrecisionSpec):
             return self._precision(name, spec, parent)
         made = self._leaf(name, spec, parent)
         return made if made is not None else self._rows(name, spec, parent)
+
+    def _array(self, name: str, spec: ArraySpec, parent: int | None) -> _Writer:
+        """A fixed-size ``std::array<T, N>``: repetitive field with one item subfield ``_0``."""
+        writer = _Array(name, spec.size)
+        under = self._add(name, spec.cxx, LEAF, [], writer, parent, array_size=spec.size)
+        writer.item = self._declare("_0", spec.item, under)
+        writer.outs.extend(writer.item.outs)
+        return writer
 
     def _precision(self, name: str, spec: LowPrecisionSpec, parent: int | None) -> _Writer:
         """A float kept in fewer bits: one leaf column, in ROOT's lossy float type."""

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyrntuple"
-version = "1.0.0"
+version = "1.1.0"
 description = "RNTuple, ROOT 7's columnar successor to the TTree: the format read and written in pure NumPy"
 readme = "README.md"
 requires-python = ">=3.10"
